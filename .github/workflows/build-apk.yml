@@ -1,0 +1,49 @@
+name: Build debug APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build debug APK
+        run: gradle assembleDebug
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk kk-tools.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kk-tools-debug
+          path: kk-tools.apk
+      # Publish a Release with the APK so anyone can download it.
+      # Tag pushes use their tag; main pushes use v<versionName> from
+      # app/build.gradle (the action creates the tag if it is missing).
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            VERSION=$(grep -o 'versionName "[^"]*"' app/build.gradle | head -1 | cut -d'"' -f2)
+            echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish release APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: kk tools ${{ steps.tag.outputs.tag }}
+          files: kk-tools.apk
