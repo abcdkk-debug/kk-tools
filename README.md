@@ -13,7 +13,7 @@
 
 去 GitHub repo 嘅 Releases 頁面下載 `kk-tools.apk`，用 Android 手機撳嚟安裝。
 第一次裝 APK 嗰陣，系統可能會問係咪容許呢個來源安裝，揀容許就得。
-呢個係 debug 簽名嘅試玩版，唔係 Play Store 正式版。
+呢個係試玩版，唔係 Play Store 正式版。v1.8 起所有版本都用同一把簽名 key 簽名，可以直接裝新版覆蓋舊版；v1.7 或之前係每版唔同 key，由嗰啲版本升上嚟要先卸載舊版一次。
 
 ## 自己改／自己 build
 
