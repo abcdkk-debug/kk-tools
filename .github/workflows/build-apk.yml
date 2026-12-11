@@ -1,4 +1,4 @@
-name: Build debug APK
+name: Build signed APK
 
 on:
   workflow_dispatch:
@@ -21,13 +21,24 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Build debug APK
-        run: gradle assembleDebug
+      # Restore the one persistent signing key from repo secrets.
+      # Every release must be signed with this same key, otherwise
+      # Android refuses to install a new version over an older one.
+      - name: Restore signing keystore
+        run: |
+          echo "${{ secrets.KK_TOOLS_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/kk-tools-signing.keystore"
+      - name: Build signed release APK
+        env:
+          KK_TOOLS_KEYSTORE: ${{ runner.temp }}/kk-tools-signing.keystore
+          KK_TOOLS_KEYSTORE_PASSWORD: ${{ secrets.KK_TOOLS_KEYSTORE_PASSWORD }}
+          KK_TOOLS_KEY_ALIAS: kk-tools
+          KK_TOOLS_KEY_PASSWORD: ${{ secrets.KK_TOOLS_KEY_PASSWORD }}
+        run: gradle assembleRelease
       - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk kk-tools.apk
+        run: cp app/build/outputs/apk/release/app-release.apk kk-tools.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: kk-tools-debug
+          name: kk-tools-release
           path: kk-tools.apk
       # Publish a Release with the APK so anyone can download it.
       # Tag pushes use their tag; main pushes use v<versionName> from
