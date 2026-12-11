@@ -10,13 +10,32 @@ android {
         applicationId "com.kwok.trialapp"
         minSdk 26
         targetSdk 34
-        versionCode 8
-        versionName "1.7"
+        versionCode 11
+        versionName "1.10"
+    }
+
+    signingConfigs {
+        // Persistent signing key, supplied via environment (locally from
+        // the keystore kept outside the repo; in CI from GitHub secrets).
+        // Every release must use the same key, or Android refuses to
+        // install a new version over an older one.
+        release {
+            def keystorePath = System.getenv("KK_TOOLS_KEYSTORE")
+            if (keystorePath) {
+                storeFile file(keystorePath)
+                storePassword System.getenv("KK_TOOLS_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("KK_TOOLS_KEY_ALIAS") ?: "kk-tools"
+                keyPassword System.getenv("KK_TOOLS_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             minifyEnabled false
+            if (System.getenv("KK_TOOLS_KEYSTORE")) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 
