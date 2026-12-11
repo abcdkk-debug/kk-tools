@@ -21,7 +21,7 @@ sed 's|<manifest |<manifest package="com.kwok.trialapp" |' \
     --manifest "$WORK/AndroidManifest.xml" \
     --java "$WORK/gen" \
     --min-sdk-version 26 --target-sdk-version 34 \
-    --version-code 8 --version-name 1.7 \
+    --version-code 11 --version-name 1.10 \
     "$WORK/compiled.zip"
 
 javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR" \
@@ -34,15 +34,23 @@ javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR" \
 (cd "$WORK/dex" && zip -q ../unsigned.apk classes.dex)
 "$BT/zipalign" -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 
-if [ ! -f "$WORK/debug.keystore" ]; then
-    keytool -genkeypair -keystore "$WORK/debug.keystore" \
-        -storepass android -keypass android \
-        -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
-        -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+# Sign with the persistent kk tools key (kept outside the repo, never
+# committed). Every build must use this same key: Android refuses to
+# install a new version over an older one signed with a different key,
+# which is what per-build debug keys caused before v1.8.
+KEYSTORE="${KK_TOOLS_KEYSTORE:-../../hidden_files/kk-tools-signing.keystore}"
+KEY_ALIAS="${KK_TOOLS_KEY_ALIAS:-kk-tools}"
+if [ ! -f "$KEYSTORE" ]; then
+    echo "Signing keystore not found: $KEYSTORE" >&2
+    echo "Generate it once and keep it safe; do not commit it." >&2
+    exit 1
 fi
+: "${KK_TOOLS_KEYSTORE_PASSWORD:?set KK_TOOLS_KEYSTORE_PASSWORD}"
+: "${KK_TOOLS_KEY_PASSWORD:?set KK_TOOLS_KEY_PASSWORD}"
 
-"$BT/apksigner" sign --ks "$WORK/debug.keystore" \
-    --ks-pass pass:android --key-pass pass:android \
+"$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" \
+    --ks-pass "pass:$KK_TOOLS_KEYSTORE_PASSWORD" \
+    --key-pass "pass:$KK_TOOLS_KEY_PASSWORD" \
     --out android-trial-app.apk "$WORK/aligned.apk"
 "$BT/apksigner" verify android-trial-app.apk
 echo "Built android-trial-app.apk"
