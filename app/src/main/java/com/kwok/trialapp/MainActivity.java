@@ -36,6 +36,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class MainActivity extends Activity {
 
@@ -66,10 +67,25 @@ public class MainActivity extends Activity {
     private LinearLayout bluetoothList;
     private final Map<String, BluetoothDevice> knownDevices = new HashMap<>();
     private final Set<String> connectedAddresses = new HashSet<>();
-    private final Map<String, Integer> batteryCache = new HashMap<>();
+    private final Map<String, Integer> batteryCache = new ConcurrentHashMap<>();
     private final Set<String> gattAttempted = new HashSet<>();
+    // Addresses whose cached battery value came from a one-off BLE read.
+    // Those values go stale, so a refresh drops them and re-reads instead
+    // of showing the first reading forever.
+    private final Set<String> bleBatteryAddresses = ConcurrentHashMap.newKeySet();
+    // Bumped on every refresh so late profile-proxy callbacks from an
+    // earlier refresh cannot re-add devices that have since disconnected.
+    private int refreshGeneration = 0;
     private final List<BluetoothGatt> openGatts = new ArrayList<>();
     private BroadcastReceiver bluetoothReceiver;
+    // Which screen is showing. Saved across recreation (rotation,
+    // process death) so the user lands back on the same tool instead
+    // of being bounced to the home list.
+    private static final int SCREEN_HOME = 0;
+    private static final int SCREEN_BLUETOOTH = 1;
+    private static final int SCREEN_PHONE_BATTERY = 2;
+    private static final String STATE_SCREEN = "currentScreen";
+    private int currentScreen = SCREEN_HOME;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -94,29 +110,50 @@ public class MainActivity extends Activity {
         bluetoothList = findViewById(R.id.bluetoothList);
         Button bluetoothRefreshButton = findViewById(R.id.bluetoothRefreshButton);
         bluetoothRefreshButton.setOnClickListener(v -> {
-            gattAttempted.clear();
+            resetBleBatteryAttempts();
             refreshBluetooth(true);
         });
 
         registerBluetoothReceiver();
         registerPhoneBatteryReceiver();
+
+        // Restore the screen the user was on before recreation.
+        if (savedInstanceState != null) {
+            int restored = savedInstanceState.getInt(STATE_SCREEN, SCREEN_HOME);
+            if (restored == SCREEN_BLUETOOTH) {
+                showBluetoothTool();
+            } else if (restored == SCREEN_PHONE_BATTERY) {
+                showPhoneBatteryTool();
+            } else {
+                showHome();
+            }
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt(STATE_SCREEN, currentScreen);
     }
 
     private void showHome() {
+        currentScreen = SCREEN_HOME;
         bluetoothLayout.setVisibility(View.GONE);
         phoneBatteryLayout.setVisibility(View.GONE);
         homeLayout.setVisibility(View.VISIBLE);
     }
 
     private void showBluetoothTool() {
+        currentScreen = SCREEN_BLUETOOTH;
         homeLayout.setVisibility(View.GONE);
         phoneBatteryLayout.setVisibility(View.GONE);
         bluetoothLayout.setVisibility(View.VISIBLE);
-        gattAttempted.clear();
+        resetBleBatteryAttempts();
         refreshBluetooth(true);
     }
 
     private void showPhoneBatteryTool() {
+        currentScreen = SCREEN_PHONE_BATTERY;
         homeLayout.setVisibility(View.GONE);
         bluetoothLayout.setVisibility(View.GONE);
         phoneBatteryLayout.setVisibility(View.VISIBLE);
@@ -138,6 +175,9 @@ public class MainActivity extends Activity {
         super.onResume();
         if (bluetoothLayout.getVisibility() == View.VISIBLE
                 && hasBluetoothPermission()) {
+            // Returning to the app: allow one fresh BLE battery attempt
+            // per device instead of keeping an earlier failure forever.
+            resetBleBatteryAttempts();
             refreshBluetooth(false);
         }
         if (phoneBatteryLayout.getVisibility() == View.VISIBLE) {
@@ -365,6 +405,18 @@ public class MainActivity extends Activity {
                 } else if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)
                         || BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)
                         || BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
+                    if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
+                        // Let a reconnected device retry its BLE battery
+                        // read, and drop its cached value so the old
+                        // reading is not shown after it reconnects.
+                        BluetoothDevice device =
+                                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                        if (device != null) {
+                            gattAttempted.remove(device.getAddress());
+                            batteryCache.remove(device.getAddress());
+                            bleBatteryAddresses.remove(device.getAddress());
+                        }
+                    }
                     if (hasBluetoothPermission()) {
                         refreshBluetooth(false);
                     }
@@ -410,6 +462,7 @@ public class MainActivity extends Activity {
 
         knownDevices.clear();
         connectedAddresses.clear();
+        final int generation = ++refreshGeneration;
         try {
             Set<BluetoothDevice> bonded = adapter.getBondedDevices();
             if (bonded != null) {
@@ -434,11 +487,17 @@ public class MainActivity extends Activity {
         // returns false for it on older Android).
         int[] profiles = {BluetoothProfile.HEADSET, BluetoothProfile.A2DP,
                 BluetoothProfile.GATT, 4 /* HID_HOST */,
-                BluetoothProfile.LE_AUDIO};
+                BluetoothProfile.LE_AUDIO, BluetoothProfile.HEARING_AID};
         for (int profile : profiles) {
             adapter.getProfileProxy(this, new BluetoothProfile.ServiceListener() {
                 @Override
                 public void onServiceConnected(int p, BluetoothProfile proxy) {
+                    if (generation != refreshGeneration) {
+                        // A newer refresh has superseded this one; ignore
+                        // stale results instead of re-adding devices.
+                        adapter.closeProfileProxy(p, proxy);
+                        return;
+                    }
                     try {
                         for (BluetoothDevice device : proxy.getConnectedDevices()) {
                             knownDevices.put(device.getAddress(), device);
@@ -513,12 +572,13 @@ public class MainActivity extends Activity {
         return "未命名設備";
     }
 
-    /** Battery from cache, else the hidden BluetoothDevice.getBatteryLevel(). */
+    /**
+     * Battery from the hidden BluetoothDevice.getBatteryLevel(), read fresh
+     * on every render so the value cannot go stale; the cache (filled by
+     * the battery broadcast and BLE reads) is only a fallback for devices
+     * where the hidden call is unavailable.
+     */
     private int batteryLevel(BluetoothDevice device) {
-        Integer cached = batteryCache.get(device.getAddress());
-        if (cached != null) {
-            return cached;
-        }
         try {
             Method method = device.getClass().getMethod("getBatteryLevel");
             Object result = method.invoke(device);
@@ -532,7 +592,8 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
             // Not reported by this device / not accessible on this Android version.
         }
-        return -1;
+        Integer cached = batteryCache.get(device.getAddress());
+        return cached != null ? cached : -1;
     }
 
     private boolean isConnectedByReflection(BluetoothDevice device) {
@@ -543,6 +604,20 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    /**
+     * Forget earlier BLE battery attempts and the values they produced, so
+     * the next render re-reads them. Without this, a BLE-only device keeps
+     * showing its first reading: batteryLevel() returns the cached value,
+     * so maybeReadBleBattery() is never called again.
+     */
+    private void resetBleBatteryAttempts() {
+        for (String address : bleBatteryAddresses) {
+            batteryCache.remove(address);
+        }
+        bleBatteryAddresses.clear();
+        gattAttempted.clear();
     }
 
     /** Fallback for BLE devices: read the standard Battery Service (0x180F/0x2A19). */
@@ -590,6 +665,7 @@ public class MainActivity extends Activity {
                         int level = value[0] & 0xFF;
                         if (level <= 100) {
                             batteryCache.put(device.getAddress(), level);
+                            bleBatteryAddresses.add(device.getAddress());
                             mainHandler.post(() -> renderBluetoothList());
                         }
                     }
@@ -606,6 +682,7 @@ public class MainActivity extends Activity {
                                 BluetoothGattCharacteristic.FORMAT_UINT8, 0);
                         if (level != null && level >= 0 && level <= 100) {
                             batteryCache.put(device.getAddress(), level);
+                            bleBatteryAddresses.add(device.getAddress());
                             mainHandler.post(() -> renderBluetoothList());
                         }
                     }
