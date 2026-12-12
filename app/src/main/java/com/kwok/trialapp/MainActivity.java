@@ -77,6 +77,17 @@ public class MainActivity extends Activity {
     // earlier refresh cannot re-add devices that have since disconnected.
     private int refreshGeneration = 0;
     private final List<BluetoothGatt> openGatts = new ArrayList<>();
+    // One in-flight BLE battery read per device. A refresh (or returning
+    // to the app) resets the attempt flags, and without this guard the
+    // re-render would open a second GATT connection to a device whose
+    // first read is still pending, which some devices answer with a
+    // failed read (status 133) instead of a battery level.
+    private final Set<String> gattInFlight = new HashSet<>();
+    private final Map<BluetoothGatt, String> gattAddresses = new HashMap<>();
+    // Devices seen disconnecting. Late battery broadcasts / GATT reads
+    // for these are ignored, so a stale value cannot re-enter the cache
+    // after disconnect cleared it and then be shown on reconnect.
+    private final Set<String> disconnectedAddresses = ConcurrentHashMap.newKeySet();
     private BroadcastReceiver bluetoothReceiver;
     // Which screen is showing. Saved across recreation (rotation,
     // process death) so the user lands back on the same tool instead
@@ -200,6 +211,8 @@ public class MainActivity extends Activity {
             }
         }
         openGatts.clear();
+        gattInFlight.clear();
+        gattAddresses.clear();
         if (phoneBatteryReceiver != null) {
             try {
                 unregisterReceiver(phoneBatteryReceiver);
@@ -398,13 +411,27 @@ public class MainActivity extends Activity {
                     BluetoothDevice device =
                             intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
                     int level = intent.getIntExtra(EXTRA_BATTERY_LEVEL, -1);
-                    if (device != null && level >= 0 && level <= 100) {
+                    if (device != null && level >= 0 && level <= 100
+                            && !disconnectedAddresses.contains(device.getAddress())) {
                         batteryCache.put(device.getAddress(), level);
                         renderBluetoothList();
                     }
                 } else if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)
                         || BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)
                         || BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
+                    if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
+                        // Reconnected: drop any earlier cached value so
+                        // this connection re-reads instead of showing
+                        // the previous session's battery level.
+                        BluetoothDevice device =
+                                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                        if (device != null) {
+                            disconnectedAddresses.remove(device.getAddress());
+                            gattAttempted.remove(device.getAddress());
+                            batteryCache.remove(device.getAddress());
+                            bleBatteryAddresses.remove(device.getAddress());
+                        }
+                    }
                     if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
                         // Let a reconnected device retry its BLE battery
                         // read, and drop its cached value so the old
@@ -412,6 +439,7 @@ public class MainActivity extends Activity {
                         BluetoothDevice device =
                                 intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
                         if (device != null) {
+                            disconnectedAddresses.add(device.getAddress());
                             gattAttempted.remove(device.getAddress());
                             batteryCache.remove(device.getAddress());
                             bleBatteryAddresses.remove(device.getAddress());
@@ -627,9 +655,13 @@ public class MainActivity extends Activity {
                 && type != BluetoothDevice.DEVICE_TYPE_DUAL) {
             return;
         }
+        if (gattInFlight.contains(device.getAddress())) {
+            return;
+        }
         if (!gattAttempted.add(device.getAddress())) {
             return;
         }
+        gattInFlight.add(device.getAddress());
         try {
             BluetoothGatt gatt = device.connectGatt(this, false, new BluetoothGattCallback() {
                 @Override
@@ -663,7 +695,8 @@ public class MainActivity extends Activity {
                             && BATTERY_LEVEL_CHAR.equals(characteristic.getUuid())
                             && value != null && value.length > 0) {
                         int level = value[0] & 0xFF;
-                        if (level <= 100) {
+                        if (level <= 100
+                                && !disconnectedAddresses.contains(device.getAddress())) {
                             batteryCache.put(device.getAddress(), level);
                             bleBatteryAddresses.add(device.getAddress());
                             mainHandler.post(() -> renderBluetoothList());
@@ -680,7 +713,8 @@ public class MainActivity extends Activity {
                             && BATTERY_LEVEL_CHAR.equals(characteristic.getUuid())) {
                         Integer level = characteristic.getIntValue(
                                 BluetoothGattCharacteristic.FORMAT_UINT8, 0);
-                        if (level != null && level >= 0 && level <= 100) {
+                        if (level != null && level >= 0 && level <= 100
+                                && !disconnectedAddresses.contains(device.getAddress())) {
                             batteryCache.put(device.getAddress(), level);
                             bleBatteryAddresses.add(device.getAddress());
                             mainHandler.post(() -> renderBluetoothList());
@@ -691,15 +725,23 @@ public class MainActivity extends Activity {
             }, BluetoothDevice.TRANSPORT_LE);
             if (gatt != null) {
                 openGatts.add(gatt);
+                gattAddresses.put(gatt, device.getAddress());
                 // Don't leave a GATT connection hanging if the device never answers.
                 mainHandler.postDelayed(() -> closeGatt(gatt), 10000);
+            } else {
+                gattInFlight.remove(device.getAddress());
             }
         } catch (SecurityException ignored) {
+            gattInFlight.remove(device.getAddress());
         }
     }
 
     private void closeGatt(BluetoothGatt gatt) {
         mainHandler.post(() -> {
+            String address = gattAddresses.remove(gatt);
+            if (address != null) {
+                gattInFlight.remove(address);
+            }
             if (openGatts.remove(gatt)) {
                 try {
                     gatt.disconnect();
